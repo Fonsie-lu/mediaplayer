@@ -13,8 +13,18 @@ import (
 	"mediaplayer/internal/transcode"
 )
 
+// probeReply is the probe as one client should see it: Direct (which shadows
+// the embedded field) is the verdict for the caps it sent, DirectCaps the ones
+// that verdict rests on.
+type probeReply struct {
+	*transcode.ProbeResult
+	Direct     bool      `json:"direct"`
+	DirectCaps []string  `json:"direct_caps"`
+	Sidecars   []sidecar `json:"sidecars"`
+}
+
 func (h *Handler) probe(w http.ResponseWriter, r *http.Request) {
-	_, full, ok := h.queryTarget(w, r)
+	mount, full, ok := h.queryTarget(w, r)
 	if !ok {
 		return
 	}
@@ -27,7 +37,9 @@ func (h *Handler) probe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	reply := probeReply{ProbeResult: res, Sidecars: findSidecars(mount.Path, r.URL.Query().Get("path"))}
+	reply.DirectCaps, reply.Direct = res.DirectFor(transcode.ParseCaps(r.URL.Query().Get("caps")))
+	writeJSON(w, http.StatusOK, reply)
 }
 
 func (h *Handler) streamDirect(w http.ResponseWriter, r *http.Request) {
@@ -51,9 +63,6 @@ func (h *Handler) streamDirect(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, full)
 }
 
-// mpegts-embeddable audio codecs browsers can decode — eligible for -c:a copy.
-var copyableAudio = map[string]bool{"aac": true, "mp3": true}
-
 // remuxMaxSegment caps segment length in remux mode. Sources with very
 // sparse keyframes would otherwise produce huge segments (slow seeks, big
 // tmpfs spikes), so those fall back to a re-encode with forced keyframes.
@@ -63,6 +72,21 @@ const remuxMaxSegment = 30.0
 // else ("", "auto", "source") means the source resolution.
 var qualityHeights = map[string]int{"1080": 1080, "720": 720, "480": 480}
 
+// hdrMaxHeight caps an HDR transcode unless the source resolution was asked for
+// by name. Tone mapping is the most expensive thing a batch can do: measured on
+// a fast 8-core desktop, 4K ran at 1.4x realtime against 4x once scaled down to
+// 1080, which leaves an ordinary server no room to keep up. A big GPU does 4K at
+// 3.7x, but how big the GPU is nobody has asked.
+const hdrMaxHeight = 1080
+
+// streamRequest is what a client asked for, as the query string gave it.
+type streamRequest struct {
+	Quality string
+	Audio   string // audio-stream-relative index; anything invalid means the probed preference
+	Burn    string // subtitle-stream-relative index of a bitmap track to draw in; "" for none
+	Caps    transcode.Caps
+}
+
 // streamPlan is how a session will produce its segments: the whole
 // remux-vs-transcode decision, as a value.
 type streamPlan struct {
@@ -71,6 +95,11 @@ type streamPlan struct {
 	CopyAudio  bool
 	CopyVideo  bool      // remux mode
 	Boundaries []float64 // remux segment boundaries, from the source origin
+	ToneMap    string    // HDR transfer to convert from, "" for none
+	Burn       *transcode.BurnIn
+	// Caps are the client's claims this plan rests on. The player gets them
+	// back, so that when playback fails it knows which to withdraw.
+	Caps []string
 }
 
 func (p streamPlan) mode() string {
@@ -80,38 +109,80 @@ func (p streamPlan) mode() string {
 	return "transcode"
 }
 
-// planStream decides how to stream probe at quality q with the requested audio
-// track (audio-stream-relative, as the query string gave it; anything invalid
-// means the probed preference). keyframes supplies the source's keyframe times
-// measured from its origin, and is only called when remux is on the table —
-// it is the expensive part (a whole-file scan), which is also why it is a
-// parameter: everything else here is pure and tested without ffprobe.
+// planStream decides how to stream probe for req. keyframes supplies the
+// source's keyframe times measured from its origin, and is only called when
+// remux is on the table — it is the expensive part (a whole-file scan), which
+// is also why it is a parameter: everything else here is pure and tested
+// without ffprobe.
 //
-// Remux needs video every browser decodes (8-bit 4:2:0 h264 — Hi10P shares
-// the codec name and decodes nowhere), no height cap, and a keyframe layout
-// that splits into segments of at most remuxMaxSegment. Anything else is
-// transcoded.
-func planStream(probe *transcode.ProbeResult, q, audio string, keyframes func() ([]float64, error)) streamPlan {
-	p := streamPlan{MaxHeight: qualityHeights[q], AudioIdx: probe.PreferredAudio}
-	if a, err := strconv.Atoi(audio); err == nil && a >= 0 && a < len(probe.AudioTracks) {
+// Remux needs video the client decodes and mpegts can carry (see
+// ProbeResult.Remuxable), no height cap, nothing to draw into the picture, and
+// a keyframe layout that splits into segments of at most remuxMaxSegment.
+// Anything else is transcoded.
+func planStream(probe *transcode.ProbeResult, req streamRequest, keyframes func() ([]float64, error)) streamPlan {
+	p := streamPlan{MaxHeight: qualityHeights[req.Quality], AudioIdx: probe.PreferredAudio}
+	if a, err := strconv.Atoi(req.Audio); err == nil && a >= 0 && a < len(probe.AudioTracks) {
 		p.AudioIdx = a
 	}
+	acodec := ""
 	if p.AudioIdx < len(probe.AudioTracks) {
-		p.CopyAudio = copyableAudio[probe.AudioTracks[p.AudioIdx].Codec]
+		acodec = probe.AudioTracks[p.AudioIdx].Codec
 	}
-	if probe.VCodec != "h264" || !probe.BrowserDecodableVideo() || p.MaxHeight != 0 {
-		return p
+	// No caps here: a transcode copies audio only in a batch with nothing to
+	// trim, so the first batch would carry AC-3 and the rest AAC.
+	_, p.CopyAudio = transcode.CopyableAudio(acodec, nil)
+	burn, burning := burnTrack(probe, req.Burn)
+	if need, ok := probe.Remuxable(req.Caps); ok && p.MaxHeight == 0 && !burning {
+		// Unscannable, or keyframes too sparse to split on: re-encode instead.
+		if kfs, err := keyframes(); err == nil && len(kfs) > 0 {
+			b := transcode.BuildBoundaries(kfs, probe.Duration, session.SegDuration)
+			if transcode.MaxGap(b) <= remuxMaxSegment {
+				p.CopyVideo, p.Boundaries = true, b
+				if need != "" {
+					p.Caps = append(p.Caps, need)
+				}
+				if need, p.CopyAudio = transcode.CopyableAudio(acodec, req.Caps); need != "" && p.CopyAudio {
+					p.Caps = append(p.Caps, need)
+				}
+				return p
+			}
+		}
 	}
-	kfs, err := keyframes()
-	if err != nil || len(kfs) == 0 {
-		return p // unscannable — re-encode instead
+	if probe.HDR() {
+		p.ToneMap = probe.Transfer
+		if p.MaxHeight == 0 && req.Quality != "source" && probe.Height > hdrMaxHeight {
+			p.MaxHeight = hdrMaxHeight
+		}
 	}
-	b := transcode.BuildBoundaries(kfs, probe.Duration, session.SegDuration)
-	if transcode.MaxGap(b) > remuxMaxSegment {
-		return p // keyframes too sparse to split on
+	if burning {
+		w, h := outputSize(probe.Width, probe.Height, p.MaxHeight)
+		p.Burn = &transcode.BurnIn{Track: burn, W: w, H: h}
 	}
-	p.CopyVideo, p.Boundaries = true, b
 	return p
+}
+
+// burnTrack resolves a requested burn-in index to a bitmap subtitle track of
+// the probed file. Text tracks don't qualify: the browser renders those.
+func burnTrack(probe *transcode.ProbeResult, req string) (int, bool) {
+	n, err := strconv.Atoi(req)
+	if err != nil {
+		return 0, false
+	}
+	for _, t := range probe.SubtitleTracks {
+		if t.Index == n && t.Image {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// outputSize is the frame size a transcode capped at maxHeight (0 = uncapped)
+// produces, matching ffmpeg's scale=-2:min(maxHeight,ih).
+func outputSize(w, h, maxHeight int) (int, int) {
+	if maxHeight == 0 || h <= maxHeight {
+		return w, h
+	}
+	return (w*maxHeight/h + 1) / 2 * 2, maxHeight
 }
 
 // streamOpen registers a transcode session. No ffmpeg yet — segments are
@@ -119,7 +190,9 @@ func planStream(probe *transcode.ProbeResult, q, audio string, keyframes func() 
 // immediately and can seek anywhere.
 //
 // Query: mount, path, q (quality: source/1080/720/480), audio
-// (audio-stream-relative track index; defaults to the probed preference).
+// (audio-stream-relative track index; defaults to the probed preference), burn
+// (subtitle-stream-relative index of a bitmap track to draw in), caps (see
+// transcode.Caps).
 // The legacy `t` (start seconds) is accepted for backward compat but
 // ignored: with VOD playlists the client seeks via standard HLS, not via a
 // re-spawn at offset. See planStream for the remux-vs-transcode decision.
@@ -139,9 +212,21 @@ func (h *Handler) streamOpen(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "could not determine duration")
 		return
 	}
-	plan := planStream(probe, q, query.Get("audio"), func() ([]float64, error) {
+	plan := planStream(probe, streamRequest{
+		Quality: q,
+		Audio:   query.Get("audio"),
+		Burn:    query.Get("burn"),
+		Caps:    transcode.ParseCaps(query.Get("caps")),
+	}, func() ([]float64, error) {
 		return transcode.KeyframeTimes(full, probe.StartTime)
 	})
+	var hw *transcode.Hardware
+	if !plan.CopyVideo && h.Hardware != nil {
+		hw = h.Hardware()
+	}
+	if plan.ToneMap != "" && !(hw != nil && hw.ToneMap) && !transcode.CanToneMap() {
+		plan.ToneMap = ""
+	}
 
 	// A keyframe scan can take minutes. Nobody would ever learn the ID of a
 	// session registered for an open the client has already abandoned (a
@@ -162,7 +247,11 @@ func (h *Handler) streamOpen(w http.ResponseWriter, r *http.Request) {
 		AudioIdx:    plan.AudioIdx,
 		Dir:         dir,
 		Origin:      probe.StartTime,
+		HW:          hw,
 		Deinterlace: probe.Interlaced,
+		Rotated:     probe.Rotated,
+		ToneMap:     plan.ToneMap,
+		Burn:        plan.Burn,
 		CopyVideo:   plan.CopyVideo,
 		CopyAudio:   plan.CopyAudio,
 		Boundaries:  plan.Boundaries,
@@ -173,14 +262,21 @@ func (h *Handler) streamOpen(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	log.Printf("[session %s] opened path=%s dur=%.1fs q=%s audio=%d mode=%s acopy=%t deint=%t origin=%.3f segs=%d dir=%s",
-		sid, rel, probe.Duration, q, plan.AudioIdx, plan.mode(), plan.CopyAudio, sess.Deinterlace && !plan.CopyVideo,
-		probe.StartTime, sess.NumSegments(), dir)
+	encoder := "copy"
+	if !plan.CopyVideo {
+		encoder = hw.Name()
+	}
+	log.Printf("[session %s] opened path=%s dur=%.1fs q=%s audio=%d mode=%s enc=%s acopy=%t deint=%t tonemap=%t burn=%t caps=%s origin=%.3f segs=%d dir=%s",
+		sid, rel, probe.Duration, q, plan.AudioIdx, plan.mode(), encoder, plan.CopyAudio, sess.Deinterlace && !plan.CopyVideo,
+		plan.ToneMap != "", plan.Burn != nil, strings.Join(plan.Caps, ","), probe.StartTime, sess.NumSegments(), dir)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session":  sid,
 		"playlist": "/api/stream/hls/" + sid + "/playlist.m3u8",
 		"duration": probe.Duration,
 		"mode":     plan.mode(),
+		"encoder":  encoder,
+		"caps":     plan.Caps,
+		"tonemap":  plan.ToneMap != "",
 	})
 }
 

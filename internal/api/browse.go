@@ -27,7 +27,9 @@ var videoExts = map[string]bool{
 	".mp4": true, ".m4v": true, ".mkv": true, ".webm": true, ".ts": true,
 	".m2ts": true, ".mts": true, ".avi": true, ".mov": true, ".wmv": true,
 	".flv": true, ".mpg": true, ".mpeg": true, ".3gp": true, ".ogv": true,
-	".vob": true, ".rm": true, ".rmvb": true,
+	".vob": true, ".rm": true, ".rmvb": true, ".asf": true, ".divx": true,
+	".f4v": true, ".m2v": true, ".ogm": true, ".3g2": true, ".mxf": true, ".wtv": true,
+	".vid": true,
 }
 
 func classify(name string, isDir bool) string {

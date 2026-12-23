@@ -104,6 +104,35 @@ func TestBatchSpecForMidVideo(t *testing.T) {
 	}
 }
 
+// A GPU batch that dies takes its session to the software encoder, once and for
+// good; anything else about a batch ending leaves the GPU alone.
+func TestDropHardware(t *testing.T) {
+	gpu := &transcode.Hardware{API: "vaapi"}
+	for _, c := range []struct {
+		name  string
+		hw    *transcode.Hardware
+		batch *transcode.Batch
+		n     int
+		want  bool
+	}{
+		// Exited without its very first segment: nothing says the GPU did it,
+		// but the alternative is failing the request.
+		{"nothing produced", gpu, &transcode.Batch{StartSeg: 4, Count: 16, Hardware: true}, 4, true},
+		// Ended cleanly short of n: the source is shorter than its header says.
+		{"source ran out", gpu, &transcode.Batch{StartSeg: 4, Count: 16, Hardware: true}, 9, false},
+		{"software batch", gpu, &transcode.Batch{StartSeg: 4, Count: 16}, 4, false},
+		{"already dropped", nil, &transcode.Batch{StartSeg: 4, Count: 16, Hardware: true}, 4, false},
+	} {
+		s := &Session{HW: c.hw, Duration: 3600}
+		if got := s.dropHardware(c.batch, c.n); got != c.want {
+			t.Errorf("%s: dropHardware = %t, want %t", c.name, got, c.want)
+		}
+		if got := s.batchSpecFor(4).HW; (got == nil) != (c.want || c.hw == nil) {
+			t.Errorf("%s: next batch runs on %v", c.name, got)
+		}
+	}
+}
+
 // The last batch must stop at the end of the video, not run past it.
 func TestBatchSpecForClampsAtTail(t *testing.T) {
 	s := &Session{Duration: 50} // 13 segments: 12 full + a 2s tail

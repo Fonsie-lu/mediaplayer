@@ -60,9 +60,22 @@ window.api = {
     const q = new URLSearchParams({ mount: String(mount), path });
     return this.json("/api/sheet?" + q, { signal });
   },
-  probe(mount, path) {
+  // caps (codecCaps below) lets the server count formats only this browser is
+  // known to play; `direct` in the reply is the verdict for them.
+  probe(mount, path, caps) {
     const q = new URLSearchParams({ mount: String(mount), path });
+    if (caps && caps.length) q.set("caps", caps.join(","));
     return this.json("/api/probe?" + q);
+  },
+  // Cues of an embedded text track around second t, or of a whole sidecar file.
+  subtitles(mount, path, source, t, signal) {
+    const q = new URLSearchParams({ mount: String(mount), path });
+    if (source.file) q.set("file", source.file);
+    else {
+      q.set("track", String(source.track));
+      q.set("t", String(t));
+    }
+    return this.json("/api/subtitles?" + q, { signal });
   },
   directURL(mount, path) {
     const q = new URLSearchParams({ mount: String(mount), path });
@@ -73,9 +86,12 @@ window.api = {
   // `t` on the /player *page* URL is unrelated and never reaches the server.)
   // signal lets the player abandon an open it has superseded; the server then
   // skips registering a session nobody would learn the ID of.
-  openStream(mount, path, q, audio, signal) {
+  // burn is a bitmap subtitle track for the server to draw into the picture.
+  openStream(mount, path, { q, audio, burn, caps }, signal) {
     const p = new URLSearchParams({ mount: String(mount), path, q: q || "" });
     if (audio != null) p.set("audio", String(audio));
+    if (burn != null) p.set("burn", String(burn));
+    if (caps && caps.length) p.set("caps", caps.join(","));
     return this.json("/api/stream/open?" + p, { signal });
   },
   // Sent on the way out of a stream — often out of the page — so it is a
@@ -94,6 +110,29 @@ window.api = {
   toggleStar(mount, path) {
     return this.post("/api/stars/toggle", { mount: String(mount), path });
   },
+};
+
+// Formats beyond what every browser plays, and the type string that asks this
+// one. The names are the server's (transcode.Caps); the baseline it assumes is
+// not listed because nothing hangs on the answer.
+const CAP_TYPES = {
+  "h264-10": 'video/mp4; codecs="avc1.6E0028"',
+  hevc: 'video/mp4; codecs="hvc1.1.6.L153.B0"',
+  "hevc-10": 'video/mp4; codecs="hvc1.2.4.L153.B0"',
+  ac3: 'audio/mp4; codecs="ac-3"',
+  eac3: 'audio/mp4; codecs="ec-3"',
+};
+
+// codecCaps lists the names `supports` answers yes for. A media element and MSE
+// can differ, so the caller asks each about itself.
+window.codecCaps = function (supports) {
+  return Object.keys(CAP_TYPES).filter((name) => {
+    try {
+      return !!supports(CAP_TYPES[name]);
+    } catch (_) {
+      return false;
+    }
+  });
 };
 
 window.fmtSize = function (n) {

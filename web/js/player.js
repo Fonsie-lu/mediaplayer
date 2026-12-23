@@ -10,6 +10,8 @@
   const qualitySel = document.getElementById("quality");
   const audioSel = document.getElementById("audio");
   const audioItem = document.getElementById("audio-item");
+  const subsSel = document.getElementById("subs");
+  const subsItem = document.getElementById("subs-item");
   const muteBtn = document.getElementById("mute");
   const helpBtn = document.getElementById("help-btn");
   const helpCloseBtn = document.getElementById("help-close");
@@ -19,6 +21,10 @@
   let mode = "none"; // 'direct' | 'hls'
   let probe = null;
   let currentQuality = "auto";
+  // The selector starts on "source" for a file that plays directly, which is
+  // not the same as asking for source resolution: a fallback to HLS then leaves
+  // the server free to cap an expensive transcode.
+  let qualityPicked = false;
   let currentAudio = 0;
   let keepalive = null;
   let playlistURL = null;
@@ -34,8 +40,8 @@
   // `direct` verdict is browser-agnostic — Safari has no Matroska, some
   // builds lack a codec — so the page's own attempt is the final word.
   let directFailed = false;
-  // Recovery budgets for the current stream, refilled whenever a fragment
-  // lands, so a stream that keeps failing gives up instead of looping.
+  // Recovery budgets for the current stream, refilled once it is working again
+  // (see FRAG_BUFFERED), so one that keeps failing gives up instead of looping.
   let reopens = 0;
   let mediaRecoveries = 0;
   // Where the current play() was asked to start. A failure before playback
@@ -54,6 +60,47 @@
   // Set by closeAndLeave once it has saved the position: the teardown and the
   // pagehide that follow see a reset playhead and must not write over it.
   let leaving = false;
+
+  // ---------- What this browser decodes ----------
+  // Formats beyond the common baseline are claimed to the server (codecCaps in
+  // api.js), which then serves them raw or remuxed instead of transcoding. A
+  // claim can be wrong — Chromium says yes to HEVC for a GPU driver that goes
+  // on to fail — so each reply names the claims it relied on, and one that
+  // doesn't play is withdrawn: for the rest of the tab's life, or every such
+  // file would open with the same failed attempt.
+  const BAD_CAPS_KEY = "mp.badcaps";
+  let badCaps = [];
+  try {
+    badCaps = JSON.parse(sessionStorage.getItem(BAD_CAPS_KEY) || "[]");
+  } catch (_) {}
+  // The claims the current HLS stream rests on.
+  let streamCaps = [];
+
+  function usableCaps(supports) {
+    return codecCaps(supports).filter((c) => !badCaps.includes(c));
+  }
+  const directCaps = () => usableCaps((type) => video.canPlayType(type));
+  // Only for hls.js: native HLS wants these formats packaged differently.
+  function hlsCaps() {
+    if (!window.Hls || !window.Hls.isSupported()) return [];
+    const mse = window.ManagedMediaSource || window.MediaSource;
+    return usableCaps((type) => mse.isTypeSupported(type));
+  }
+  function withdrawCaps(caps) {
+    badCaps = [...new Set([...badCaps, ...caps])];
+    try {
+      sessionStorage.setItem(BAD_CAPS_KEY, JSON.stringify(badCaps));
+    } catch (_) {}
+  }
+  // Whether the current source has played long enough to prove its formats
+  // decode here, so that a later error is damage in the file, not a bad claim.
+  function provenToPlay() {
+    let sec = 0;
+    for (let i = 0; i < video.played.length; i++) {
+      sec += video.played.end(i) - video.played.start(i);
+    }
+    return sec > 5;
+  }
 
   // ---------- Resume positions ----------
   // localStorage map `mp.resume`: "<mount>:<path>" -> {t, dur, ts}.
@@ -148,7 +195,7 @@
       return;
     }
     try {
-      probe = await api.probe(mount, path);
+      probe = await api.probe(mount, path, directCaps());
     } catch (e) {
       setStatus("probe failed: " + e.message, true);
       return;
@@ -157,7 +204,12 @@
     currentQuality = qualitySel.value;
     currentAudio = probe.preferred_audio || 0;
     renderAudioTracks();
-    await play(initialStart());
+    // Before the subtitles: a remembered track starts loading at once, and has
+    // to load for where playback is about to begin.
+    currentStart = initialStart();
+    renderSubtitleTracks();
+    describeMedia();
+    await play(currentStart);
     startLabel = "resumed";
   }
 
@@ -185,6 +237,147 @@
     audioItem.hidden = false;
   }
 
+  // ---------- Subtitles ----------
+  // The selector's values: "" for off, or a kind and a name — t<n> an embedded
+  // text track, f<file> a subtitle file beside the video, b<n> a bitmap track
+  // the server has to burn into the picture (which forces a transcode).
+  let burn = null;
+  let lastSubs = "";
+  // The language last chosen, so the next episode comes up with it too. Unset
+  // means off.
+  const SUBS_KEY = "mp.subs";
+
+  const subs = createSubtitles(video, {
+    position: resumePoint,
+    load: (source, t, signal) => api.subtitles(mount, path, source, t, signal),
+    onError: (e) => setStatus("subtitles: " + e.message, true),
+    // The native controls grow a captions menu of their own.
+    onToggle: (on) => setSubtitles(on ? lastSubs || firstSubs() : ""),
+  });
+
+  // Files say "en", containers "eng" or the older bibliographic "ger"; reduce
+  // them to one spelling so a remembered choice matches across both.
+  const BIBLIOGRAPHIC = {
+    ger: "de",
+    fre: "fr",
+    dut: "nl",
+    cze: "cs",
+    gre: "el",
+    rum: "ro",
+    chi: "zh",
+  };
+  function langKey(tag) {
+    const l = String(tag || "und")
+      .toLowerCase()
+      .split(/[._ -]/)[0];
+    if (BIBLIOGRAPHIC[l]) return BIBLIOGRAPHIC[l];
+    try {
+      return Intl.getCanonicalLocales(l)[0];
+    } catch (_) {
+      return l;
+    }
+  }
+
+  function subtitleOptions() {
+    const out = (probe.sidecars || []).map((f) => ({
+      value: "f" + f.file,
+      label: `${f.language || "und"} (file)`,
+      lang: langKey(f.language),
+      auto: !/forced/.test(f.language),
+    }));
+    (probe.subtitle_tracks || []).forEach((t) => {
+      const lang = t.language || "und";
+      const name = t.title ? `${lang} · ${t.title}` : lang;
+      out.push({
+        value: (t.image ? "b" : "t") + t.index,
+        label:
+          name + (t.forced ? " (forced)" : "") + (t.image ? " (burn in)" : ""),
+        lang: langKey(lang),
+        auto: !t.image && !t.forced,
+      });
+    });
+    return out;
+  }
+
+  const firstSubs = () => (subsSel.options[1] || { value: "" }).value;
+
+  // Fills the selector and applies the remembered language. Bitmap and forced
+  // tracks are never picked by themselves: the one costs a transcode, the other
+  // has only a few lines in it.
+  function renderSubtitleTracks() {
+    const options = subtitleOptions();
+    subsItem.hidden = options.length === 0;
+    subsSel.innerHTML = "";
+    [{ value: "", label: "off" }, ...options].forEach((s) => {
+      const o = document.createElement("option");
+      o.value = s.value;
+      o.textContent = s.label;
+      subsSel.appendChild(o);
+    });
+    let want = null;
+    try {
+      want = localStorage.getItem(SUBS_KEY);
+    } catch (_) {}
+    const match = want && options.find((s) => s.auto && s.lang === want);
+    if (match) applySubtitles(match.value);
+  }
+
+  // Puts a selector value into effect, reporting whether the stream has to be
+  // reopened for it.
+  function applySubtitles(value) {
+    const kind = value[0];
+    const name = value.slice(1);
+    const wasBurn = burn;
+    burn = kind === "b" ? Number(name) : null;
+    subsSel.value = value;
+    if (value) lastSubs = value;
+    subs.select(
+      kind === "t"
+        ? { track: Number(name) }
+        : kind === "f"
+          ? { file: name }
+          : null,
+    );
+    return burn !== wasBurn;
+  }
+
+  function setSubtitles(value) {
+    const reopen = applySubtitles(value);
+    const chosen = subtitleOptions().find((s) => s.value === value);
+    try {
+      if (chosen) localStorage.setItem(SUBS_KEY, chosen.lang);
+      else localStorage.removeItem(SUBS_KEY);
+    } catch (_) {}
+    osd(chosen ? `subtitles: ${chosen.label}` : "subtitles off");
+    if (reopen) play(resumePoint());
+  }
+
+  function toggleSubtitles() {
+    if (subsItem.hidden) osd("no subtitles");
+    else setSubtitles(subsSel.value ? "" : lastSubs || firstSubs());
+  }
+
+  // Names the page and the OS media controls (lock screen, media keys) after
+  // the file, which are otherwise all "mediaplayer · play".
+  function describeMedia() {
+    const name = path.split("/").pop();
+    document.title = name;
+    const ms = navigator.mediaSession;
+    if (!ms || !window.MediaMetadata) return;
+    ms.metadata = new MediaMetadata({
+      title: name,
+      artwork: [{ src: api.previewURL(mount, path, 600), type: "image/png" }],
+    });
+    const on = (action, fn) => {
+      try {
+        ms.setActionHandler(action, fn);
+      } catch (_) {} // an action this browser doesn't know
+    };
+    on("seekbackward", (d) => seekBy(-(d.seekOffset || 10)));
+    on("seekforward", (d) => seekBy(d.seekOffset || 10));
+    on("seekto", (d) => seekTo(d.seekTime, ""));
+  }
+
   // Direct playback always plays the container's default audio track, so a
   // non-default selection forces the HLS path (cheap: h264 sources remux).
   function audioOverridden() {
@@ -207,7 +400,8 @@
       probe.direct &&
       !directFailed &&
       (currentQuality === "source" || currentQuality === "auto") &&
-      !audioOverridden();
+      !audioOverridden() &&
+      burn === null;
     if (wantDirect) {
       mode = "direct";
       video.src = api.directURL(mount, path);
@@ -218,6 +412,7 @@
           // A container the browser can demux but a video codec it can't
           // decode plays as audio only in some engines, with no error event.
           if (probe.width > 0 && video.videoWidth === 0) {
+            withdrawCaps(probe.direct_caps || []);
             fallBackFromDirect("no picture");
             return;
           }
@@ -235,7 +430,8 @@
     }
     mode = "hls";
     const q =
-      currentQuality === "auto" || currentQuality === "source"
+      currentQuality === "auto" ||
+      (currentQuality === "source" && !qualityPicked)
         ? ""
         : currentQuality;
     let info;
@@ -244,8 +440,7 @@
       info = await api.openStream(
         mount,
         path,
-        q,
-        currentAudio,
+        { q, audio: currentAudio, burn, caps: hlsCaps() },
         openAbort.signal,
       );
     } catch (e) {
@@ -260,6 +455,7 @@
       return;
     }
     sessionId = info.session;
+    streamCaps = info.caps || [];
     attachHLS(info.playlist, startSec, gen);
     // While paused, no segment requests reach the server and the idle
     // reaper would kill the session after 10 min. Periodic playlist
@@ -268,8 +464,10 @@
     keepalive = setInterval(() => {
       fetch(playlistURL, { credentials: "same-origin" }).catch(() => {});
     }, 240000);
+    const gpu = /^(vaapi|nvenc)$/.test(info.encoder) ? ` (${info.encoder})` : "";
     setStatus(
-      `${info.mode || "transcode"} · ${q || "auto"} · ${fmtTime(info.duration || 0)}` +
+      `${info.mode || "transcode"}${gpu} · ${q || "auto"} · ${fmtTime(info.duration || 0)}` +
+        (info.tonemap ? " · HDR→SDR" : "") +
         resumeNote +
         (directFailed ? " · direct play unsupported here" : ""),
     );
@@ -341,24 +539,67 @@
     };
   }
 
+  // Reopens a stream that rests on format claims without them, if there are any
+  // and nothing yet shows them to be true.
+  function abandonClaims() {
+    if (!streamCaps.length || provenToPlay()) return false;
+    withdrawCaps(streamCaps);
+    setStatus(`${streamCaps.join(", ")} won't play here — transcoding…`);
+    play(resumePoint());
+    return true;
+  }
+
+  // Whether the user stopped playback. video.paused can't tell once a decoder
+  // has failed: the browser pauses the element itself then.
+  let userPaused = false;
+  video.addEventListener("play", () => {
+    userPaused = false;
+  });
+  video.addEventListener("pause", () => {
+    if (!video.error) userPaused = true;
+  });
+
+  // Gives the stream a fresh decoder. That reloads the element, which pauses it
+  // and puts the playhead at 0 until hls.js has seeked back — so carry on
+  // playing, and keep the 0 out of the resume position.
+  function recoverMedia() {
+    if (mediaRecoveries >= 2) return false;
+    mediaRecoveries++;
+    currentStart = resumePoint();
+    positioned = false;
+    hls.recoverMediaError();
+    if (!userPaused) startPlayback();
+    return true;
+  }
+
   function attachHLS(url, startSec, gen) {
     const Hls = window.Hls;
     if (Hls && Hls.isSupported()) {
       hls = new Hls(hlsConfig(startSec));
       hls.on(Hls.Events.FRAG_BUFFERED, () => {
         reopens = 0;
-        mediaRecoveries = 0;
+        // Fragments buffer fine under a decoder that fails on all of them, so
+        // that alone would refill this forever; only playback counts.
+        if (provenToPlay()) mediaRecoveries = 0;
       });
       hls.on(Hls.Events.ERROR, (_, data) => {
-        if (!data.fatal || gen !== playGen) return;
+        if (gen !== playGen) return;
+        // A stream resting on a claim that turns out false. hls.js calls a
+        // codec it can't add a buffer for non-fatal and plays on without it:
+        // a film with no sound.
+        const media = data.type === Hls.ErrorTypes.MEDIA_ERROR;
+        if (
+          media &&
+          (data.fatal || data.details === "bufferAddCodecError") &&
+          abandonClaims()
+        ) {
+          return;
+        }
+        if (!data.fatal) return;
         // 404 is the session, not the network: the server no longer knows
         // this session ID. hls.js doesn't retry 4xx, so this arrives at once.
         if (data.response && data.response.code === 404 && reopen()) return;
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 2) {
-          mediaRecoveries++;
-          hls.recoverMediaError();
-          return;
-        }
+        if (media && recoverMedia()) return;
         setStatus("hls fatal: " + data.details, true);
       });
       hls.loadSource(url);
@@ -388,9 +629,8 @@
     }
   }
 
-  // Element-level errors. hls.js reports through its own event, so this is
-  // only for the paths where the browser fetches by itself: a direct file it
-  // turns out not to support, and native HLS losing its session.
+  // Element-level errors: a direct file the browser turns out not to support,
+  // native HLS losing its session, and a decoder giving up on an hls.js stream.
   video.addEventListener("error", () => {
     const err = video.error;
     if (!err) return;
@@ -399,6 +639,11 @@
         err.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED ||
         err.code === MediaError.MEDIA_ERR_DECODE
       ) {
+        // An unsupported source may only be the container's fault, which HLS
+        // gets around with the same codecs; a decode error is not.
+        if (err.code === MediaError.MEDIA_ERR_DECODE && !provenToPlay()) {
+          withdrawCaps(probe.direct_caps || []);
+        }
         fallBackFromDirect(
           err.code === MediaError.MEDIA_ERR_DECODE
             ? "decode error"
@@ -407,7 +652,21 @@
       }
       return;
     }
-    if (mode === "hls" && !hls && !reopen()) {
+    if (mode !== "hls") return;
+    if (hls) {
+      // hls.js notices a dead decoder when its next append fails, and handles
+      // it through its own event. With everything already buffered there is no
+      // next append, and the picture would just stay frozen.
+      const gen = playGen;
+      setTimeout(() => {
+        if (gen !== playGen || video.error !== err) return;
+        if (!abandonClaims() && !recoverMedia()) {
+          setStatus("playback error: " + (err.message || err.code), true);
+        }
+      }, 500);
+      return;
+    }
+    if (!reopen()) {
       setStatus("playback error: " + (err.message || err.code), true);
     }
   });
@@ -467,6 +726,7 @@
       sessionId = null;
     }
     mode = "none";
+    streamCaps = [];
     // load() with no source also clears video.error and drops any error
     // event still queued for the old source, so the element-level error
     // handler can't act on a stream that is already gone.
@@ -490,8 +750,17 @@
   // ---------- UI ----------
   qualitySel.addEventListener("change", async () => {
     currentQuality = qualitySel.value;
+    qualityPicked = true;
     const srcTime = resumePoint();
     await play(srcTime);
+  });
+
+  subsSel.addEventListener("change", () => setSubtitles(subsSel.value));
+
+  // load() puts the rate back to the default one, and every quality or track
+  // switch goes through it; keep the two together so the speed survives.
+  video.addEventListener("ratechange", () => {
+    video.defaultPlaybackRate = video.playbackRate;
   });
 
   audioSel.addEventListener("change", async () => {
@@ -592,6 +861,19 @@
     osd(video.muted ? "🔇 muted" : `🔊 ${Math.round(video.volume * 100)}%`);
   }
 
+  const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+  function rateBy(step) {
+    const now = video.playbackRate;
+    const next =
+      step > 0
+        ? RATES.find((r) => r > now)
+        : RATES.filter((r) => r < now).pop();
+    // Both, not left to the ratechange listener: load() drops that event if a
+    // quality switch follows at once.
+    if (next) video.defaultPlaybackRate = video.playbackRate = next;
+    osd(`${next || now}×`);
+  }
+
   function toggleFullscreen() {
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
@@ -635,6 +917,9 @@
     ArrowDown: () => volumeBy(-0.1),
     m: toggleMute,
     f: toggleFullscreen,
+    c: toggleSubtitles,
+    "<": () => rateBy(-1),
+    ">": () => rateBy(1),
     "?": () => setHelp(helpEl.hidden),
   };
   for (let d = 0; d <= 9; d++) {

@@ -49,6 +49,14 @@
                   ><span class="desc">mute</span>
                 </li>
                 <li>
+                  <span><kbd>c</kbd></span
+                  ><span class="desc">subtitles on / off</span>
+                </li>
+                <li>
+                  <span><kbd>&lt;</kbd> <kbd>&gt;</kbd></span>
+                  <span class="desc">slower / faster</span>
+                </li>
+                <li>
                   <span><kbd>f</kbd></span
                   ><span class="desc">fullscreen</span>
                 </li>
@@ -83,6 +91,10 @@
           <span class="nav-ic" aria-hidden="true">🗣</span>
           <select id="audio" aria-label="audio track"></select>
         </label>
+        <label class="nav-item" id="subs-item" title="subtitles (c)" hidden>
+          <span class="nav-ic" aria-hidden="true">CC</span>
+          <select id="subs" aria-label="subtitles"></select>
+        </label>
         <button id="mute" title="mute (m)" aria-label="mute">
           <span class="nav-ic">🔊</span>
         </button>
@@ -113,6 +125,7 @@
       onerror="window.__hlsjsFailed = true"
     ></script>
     <script src="/js/api.js"></script>
+    <script src="/js/subtitles.js"></script>
     <script src="/js/player.js"></script>
   </body>
 </html>

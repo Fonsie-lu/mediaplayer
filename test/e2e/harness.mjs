@@ -162,6 +162,103 @@ function makeMPEG2Recording(path, seconds) {
   }
 }
 
+// A bitmap subtitle track (PGS, as on a Blu-ray) showing one white bar per
+// [from, to] pair. Written out by hand because ffmpeg can't make one: it has no
+// PGS encoder and won't turn text into pictures.
+function pgsTrack(spans) {
+  const box = { x: 760, y: 960, w: 400, h: 80 };
+  const u16 = (...v) => v.flatMap((n) => [n >> 8, n & 255]);
+  const segment = (t, type, body) => {
+    const head = Buffer.alloc(13);
+    head.write("PG");
+    head.writeUInt32BE(Math.round(t * 90000), 2);
+    head[10] = type;
+    head.writeUInt16BE(body.length, 11);
+    return Buffer.concat([head, Buffer.from(body)]);
+  };
+  const line = [0, 0xc0 | (box.w >> 8), box.w & 255, 1, 0, 0]; // one run, colour 1
+  const bitmap = Array(box.h).fill(line).flat();
+  const frame = (t, n, on) => [
+    // composition, window, [palette, object,] end
+    segment(t, 0x16, [
+      ...u16(1920, 1080),
+      0x10,
+      ...u16(n),
+      on ? 0x80 : 0,
+      0,
+      0,
+      on ? 1 : 0,
+      ...(on ? [0, 0, 0, 0, ...u16(box.x, box.y)] : []),
+    ]),
+    segment(t, 0x17, [1, 0, ...u16(box.x, box.y, box.w, box.h)]),
+    ...(on
+      ? [
+          segment(t, 0x14, [0, 0, 1, 235, 128, 128, 255]),
+          segment(t, 0x15, [
+            ...[0, 0, 0, 0xc0, 0],
+            ...u16(bitmap.length + 4, box.w, box.h),
+            ...bitmap,
+          ]),
+        ]
+      : []),
+    segment(t, 0x80, []),
+  ];
+  // The empty first frame pins the track's clock to 0; muxing rebases it.
+  const out = frame(0, 0, false);
+  spans.forEach(([from, to], i) => {
+    out.push(...frame(from, 2 * i + 1, true), ...frame(to, 2 * i + 2, false));
+  });
+  return Buffer.concat(out);
+}
+
+const srtTime = (t) =>
+  new Date(t * 1000).toISOString().slice(11, 23).replace(".", ",");
+const srt = (cues) =>
+  cues
+    .map(([a, b, text], i) => `${i + 1}\n${srtTime(a)} --> ${srtTime(b)}\n${text}\n`)
+    .join("\n");
+
+// A black film carrying a text track (a line every 5s, from 1s to 4s past), a
+// bitmap track with a bar from 60.5s to 68s, and a subtitle file beside it. The
+// bar crosses the 64s seam between two batches and appears between keyframes
+// (every 2s), so a batch starting at the seam only sees it by looking back
+// further than its own seek needs to.
+function makeSubtitled(dir, seconds) {
+  const lines = Array.from({ length: seconds / 5 }, (_, i) => [
+    i * 5 + 1,
+    i * 5 + 4,
+    `line ${i}`,
+  ]);
+  writeFileSync(join(work, "text.srt"), srt(lines));
+  writeFileSync(join(work, "bars.sup"), pgsTrack([[60.5, 68]]));
+  writeFileSync(join(dir, "subbed.en.srt"), srt([[1, seconds, "from the file"]]));
+  const r = spawnSync("ffmpeg", [
+    ...["-y", "-v", "error"],
+    ...["-f", "lavfi", "-i", `color=black:size=320x136:rate=15:duration=${seconds}`],
+    ...["-f", "lavfi", "-i", `sine=frequency=440:duration=${seconds}`],
+    ...["-i", join(work, "text.srt"), "-i", join(work, "bars.sup")],
+    ...["-map", "0", "-map", "1", "-map", "2", "-map", "3"],
+    ...["-c:v", "libx264", "-preset", "ultrafast", "-g", "30", "-c:a", "aac"],
+    ...["-c:s:0", "srt", "-c:s:1", "copy", "-metadata:s:s:0", "language=ger"],
+    join(dir, "subbed.mkv"),
+  ]);
+  if (r.status !== 0) throw new Error(`subbed.mkv: ${r.stderr}`);
+}
+
+// A short clip in a codec only some browsers have. False when this ffmpeg can't
+// encode it, which skips the check that wants it.
+function makeClip(path, codec, pixFmt) {
+  return (
+    spawnSync("ffmpeg", [
+      ...["-y", "-v", "error"],
+      ...["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=12"],
+      ...["-f", "lavfi", "-i", "sine=frequency=440:duration=12"],
+      ...["-c:v", codec, "-preset", "ultrafast", "-pix_fmt", pixFmt, "-g", "15"],
+      ...["-c:a", "aac", "-shortest", path],
+    ]).status === 0
+  );
+}
+
 console.log("building fixture…");
 makeVideo(join(media, "alpha.mp4"), 12);
 makeVideo(join(media, "beta.mp4"), 8);
@@ -175,6 +272,17 @@ writeFileSync(join(media, "sub", "two.txt"), "two\n");
 // Inside `nested`, whose own contents no listing check looks at.
 makeRecording(join(media, "sub", "nested", "rec.ts"), 90);
 makeMPEG2Recording(join(media, "sub", "nested", "rec-mpeg2.ts"), 130);
+makeSubtitled(join(media, "sub", "nested"), 150);
+const haveHi10 = makeClip(
+  join(media, "sub", "nested", "hi10.mkv"),
+  "libx264",
+  "yuv420p10le",
+);
+const haveHEVC = makeClip(
+  join(media, "sub", "nested", "hevc.mkv"),
+  "libx265",
+  "yuv420p",
+);
 
 const cfgPath = join(work, "config.json");
 writeFileSync(
@@ -182,6 +290,9 @@ writeFileSync(
   JSON.stringify({
     host: "127.0.0.1",
     port: PORT,
+    // The machine's GPU when it has one that works, as users get it.
+    // ENCODER=software covers the other path.
+    encoder: process.env.ENCODER || "auto",
     mounts: [
       { name: "testmedia", path: media },
       { name: "second", path: join(media, "sub") },
@@ -848,6 +959,110 @@ try {
     );
   }
 
+  const playerURL = (file, extra = "") =>
+    `${BASE}/player?mount=0&path=${encodeURIComponent("sub/nested/" + file)}${extra}`;
+
+  // h264 High 10 shares its codec name with what every browser plays; only
+  // asking this one tells whether it does. Chromium's software decoder does.
+  if (haveHi10) {
+    await page.goto(playerURL("hi10.mkv"), { waitUntil: "domcontentloaded" });
+    const hi10 = await page
+      .waitForFunction(
+        () => {
+          const v = document.getElementById("video");
+          return (
+            v.currentTime > 0.5 &&
+            v.videoWidth > 0 && {
+              claimed: codecCaps((t) => v.canPlayType(t)).includes("h264-10"),
+              status: document.getElementById("status").textContent,
+            }
+          );
+        },
+        { timeout: 20000 },
+      )
+      .then((h) => h.jsonValue())
+      .catch(() => null);
+    check(
+      "10-bit h264 plays directly where the browser decodes it",
+      hi10 && /^direct/.test(hi10.status) === hi10.claimed,
+      JSON.stringify(hi10),
+    );
+  }
+
+  section("player page: subtitles");
+  // The active cue beside the playhead. Lines run 1-4s past every 5s, so the
+  // text says when it should be on screen.
+  const activeLine = () =>
+    page
+      .waitForFunction(
+        () => {
+          const v = document.getElementById("video");
+          const c = v.textTracks[0]?.activeCues?.[0];
+          return c && { t: v.currentTime, text: c.text };
+        },
+        { timeout: 15000 },
+      )
+      .then((h) => h.jsonValue())
+      .catch(() => null);
+  const onTime = (l) => {
+    const n = l && /^line (\d+)$/.exec(l.text);
+    // timeupdate-grained, so allow it a little lag at the end of a line
+    return !!n && l.t >= n[1] * 5 + 0.9 && l.t <= n[1] * 5 + 4.5;
+  };
+  // Past the first 120s window, so the cues have to be the right window's.
+  await page.goto(playerURL("subbed.mkv", "&t=126"), {
+    waitUntil: "domcontentloaded",
+  });
+  await page
+    .waitForFunction(() => document.getElementById("video").currentTime > 126, {
+      timeout: 15000,
+    })
+    .catch(() => {});
+  const subOptions = await page.$$eval("#subs option", (l) =>
+    l.map((o) => o.value),
+  );
+  check(
+    "the selector lists the file, the text track and the bitmap track",
+    subOptions.join() === ",fsubbed.en.srt,t0,b1",
+    subOptions.join(),
+  );
+  await page.select("#subs", "t0");
+  const direct = await activeLine();
+  check(
+    "an embedded track shows its lines on time over a direct file",
+    onTime(direct),
+    JSON.stringify(direct),
+  );
+  await page.keyboard.press("c");
+  check(
+    "c turns subtitles off",
+    await page.evaluate(
+      () => document.getElementById("video").textTracks[0].mode === "disabled",
+    ),
+  );
+  await page.keyboard.press("c");
+  check(
+    "and c again brings the same track back",
+    (await page.$eval("#subs", (x) => x.value)) === "t0" &&
+      onTime(await activeLine()),
+  );
+  await page.select("#subs", "fsubbed.en.srt");
+  const fromFile = await activeLine();
+  check(
+    "a subtitle file beside the video is shown",
+    fromFile?.text === "from the file",
+    JSON.stringify(fromFile),
+  );
+  await page.goto(playerURL("subbed.mkv", "&t=5"), {
+    waitUntil: "domcontentloaded",
+  });
+  const remembered = await activeLine();
+  check(
+    "the language chosen comes back with the next video",
+    remembered?.text === "from the file",
+    JSON.stringify(remembered),
+  );
+
   // HLS needs hls.js, which comes from a CDN: offline, these are skipped
   // rather than failed, like the CDN errors above.
   section("player page: HLS");
@@ -1086,6 +1301,118 @@ try {
     );
     page.off("request", garbage);
     await page.setRequestInterception(false);
+
+    // The same track over a transcode, whose segments carry a clock of their
+    // own, and a playback rate that load() would have reset.
+    await page.goto(playerURL("subbed.mkv", "&t=30"), {
+      waitUntil: "domcontentloaded",
+    });
+    await playing(30.2);
+    await page.select("#subs", "t0");
+    await page.keyboard.press(">");
+    await page.select("#quality", "480");
+    await page
+      .waitForFunction(
+        () =>
+          /^transcode/.test(document.getElementById("status").textContent) &&
+          !document.getElementById("video").seeking &&
+          document.getElementById("video").readyState >= 3,
+        { timeout: 30000 },
+      )
+      .catch(() => {});
+    const overHLS = await activeLine();
+    check(
+      "subtitles stay on time across a switch to a transcode",
+      onTime(overHLS) && /^transcode/.test(await statusText()),
+      `${JSON.stringify(overHLS)} "${await statusText()}"`,
+    );
+    const rate = await page.$eval("#video", (v) => v.playbackRate);
+    check("and so does the playback speed", rate === 1.25, String(rate));
+
+    // The bar is up from 60.5s; the batch for 65s starts at 64s, and a bitmap
+    // subtitle is only sent when it appears. The frame is 320x136 with the
+    // bar near its foot, and black everywhere else.
+    await page.goto(playerURL("subbed.mkv", "&t=65"), {
+      waitUntil: "domcontentloaded",
+    });
+    await playing(65.1);
+    await page.select("#subs", "b1");
+    await page
+      .waitForFunction(
+        () => /^transcode/.test(document.getElementById("status").textContent),
+        { timeout: 30000 },
+      )
+      .catch(() => {});
+    const burned = await page
+      .waitForFunction(
+        () => {
+          const v = document.getElementById("video");
+          if (v.readyState < 2 || v.seeking || v.currentTime < 65) return false;
+          const c = document.createElement("canvas");
+          c.width = v.videoWidth;
+          c.height = v.videoHeight;
+          const g = c.getContext("2d");
+          g.drawImage(v, 0, 0);
+          const at = (y) => g.getImageData(c.width / 2, c.height * y, 1, 1).data[0];
+          return { t: v.currentTime, bar: at(0.925), above: at(0.5) };
+        },
+        { timeout: 30000 },
+      )
+      .then((h) => h.jsonValue())
+      .catch(() => null);
+    check(
+      "a bitmap subtitle already up when its batch starts is burned in",
+      burned && burned.t < 68 && burned.bar > 180 && burned.above < 40,
+      JSON.stringify(burned),
+    );
+    await page.evaluate(() => localStorage.removeItem("mp.subs"));
+
+    // A browser that says it decodes HEVC and doesn't. (This Chromium really
+    // does, given a GPU: the driver advertises it and then fails.) The server
+    // takes its word and remuxes; the player has to notice and take it back.
+    if (haveHEVC) {
+      const liar = await browser.newPage();
+      const opens = [];
+      liar.on("request", (r) => {
+        if (r.url().includes("/api/stream/open")) {
+          opens.push(new URL(r.url()).searchParams.get("caps") || "");
+        }
+      });
+      await liar.evaluateOnNewDocument(() => {
+        const real = MediaSource.isTypeSupported.bind(MediaSource);
+        MediaSource.isTypeSupported = (t) => /hvc1/.test(t) || real(t);
+      });
+      const plays = () =>
+        liar
+          .waitForFunction(
+            () =>
+              /^transcode/.test(
+                document.getElementById("status").textContent,
+              ) && document.getElementById("video").currentTime > 0.5,
+            { timeout: 30000 },
+          )
+          .then(() => true)
+          .catch(() => false);
+      const names = (o) => (o || "").split(",");
+      await liar.goto(playerURL("hevc.mkv"), { waitUntil: "domcontentloaded" });
+      const recovered = await plays();
+      check(
+        "a false claim to decode HEVC is withdrawn and the file transcoded",
+        recovered &&
+          opens.length === 2 &&
+          names(opens[0]).includes("hevc") &&
+          !names(opens[1]).includes("hevc"),
+        `playing=${recovered}, opens with caps ${JSON.stringify(opens)}`,
+      );
+      opens.length = 0;
+      await liar.goto(playerURL("hevc.mkv"), { waitUntil: "domcontentloaded" });
+      check(
+        "and not made again by the next video",
+        (await plays()) && opens.length === 1,
+        `opens with caps ${JSON.stringify(opens)}`,
+      );
+      await liar.close();
+    }
   }
   page.off("request", onSegRequest);
 

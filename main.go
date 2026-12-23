@@ -24,6 +24,7 @@ import (
 	"mediaplayer/internal/applog"
 	"mediaplayer/internal/config"
 	"mediaplayer/internal/session"
+	"mediaplayer/internal/transcode"
 	"mediaplayer/internal/tui"
 )
 
@@ -69,7 +70,10 @@ func main() {
 		log.Fatalf("stars: %v", err)
 	}
 
-	h := &api.Handler{Cfg: cfg, Sessions: mgr, Stars: stars}
+	hardware := sync.OnceValue(func() *transcode.Hardware {
+		return transcode.DetectHardware(cfg.Snapshot().Encoder)
+	})
+	h := &api.Handler{Cfg: cfg, Sessions: mgr, Stars: stars, Hardware: hardware}
 
 	web, err := fs.Sub(webFS, "web")
 	if err != nil {
@@ -110,6 +114,9 @@ func main() {
 	// background: it stats paths on the mounts, and a stalled network share
 	// must not keep the listener from coming up.
 	go stars.PruneMissing()
+	// Test encodes, about a second: in the background so they delay at most a
+	// transcode opened right away, which waits for the answer.
+	go hardware()
 
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {

@@ -80,6 +80,10 @@
   background: #000;
 }
 
+#video::cue {
+  background: rgba(22, 22, 30, 0.75);
+}
+
 /* On-screen feedback for keyboard actions. The native controls auto-hide, so
    without this a keyboard seek or volume change gives no visible response. */
 .osd {
@@ -167,6 +171,8 @@ kbd {
 }
 .player-nav select {
   min-width: 90px;
+  /* a track title can be a sentence */
+  max-width: 220px;
   font-size: 14px;
 }
 .status {

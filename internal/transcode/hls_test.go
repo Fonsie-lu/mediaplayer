@@ -93,7 +93,7 @@ func TestBatchArgsAudioTrackSelection(t *testing.T) {
 	if want := "0:a:2?"; !slices.Contains(maps, want) {
 		t.Errorf("-map %s missing, got %v", want, maps)
 	}
-	if want := "0:v:0?"; !slices.Contains(maps, want) {
+	if want := "0:V:0?"; !slices.Contains(maps, want) {
 		t.Errorf("-map %s missing, got %v", want, maps)
 	}
 }
@@ -579,5 +579,67 @@ func TestDiscardPartialSparesOlderFiles(t *testing.T) {
 	(&Batch{Dir: dir, StartSeg: 0, Count: 8, started: time.Now()}).discardPartial()
 	if _, err := os.Stat(p); err != nil {
 		t.Error("a segment older than the batch was removed")
+	}
+}
+
+// Tone mapping is the costliest filter per pixel, so it must see the scaled
+// picture, and the frames have to be tagged before zscale does: it fails on a
+// file that leaves its primaries out, and many do.
+func TestBatchArgsToneMapAfterScale(t *testing.T) {
+	spec := BatchSpec{
+		Input: "in.mkv", Dir: "/d", StartSeg: 5, Count: 4,
+		StartSec: 20, DurSec: 16, SegDur: 4, MaxHeight: 1080, ToneMap: "smpte2084",
+	}
+	vf := argVal(t, batchArgs(spec, batchPlan{seekAt: 18, anchor: 20, backoff: 2}), "-vf")
+	scaleAt, mapAt := strings.Index(vf, "scale=-2:"), strings.Index(vf, "color_trc=smpte2084:colorspace=bt2020nc,zscale=")
+	if scaleAt < 0 || mapAt < scaleAt {
+		t.Errorf("-vf = %q, want the scale before the tone mapping", vf)
+	}
+	spec.CopyVideo = true
+	if args := batchArgs(spec, batchPlan{seekAt: 20, anchor: 20}); has(args, "-vf") {
+		t.Errorf("tone mapping in a remux batch: %v", args)
+	}
+}
+
+func TestBatchArgsBurnIn(t *testing.T) {
+	spec := BatchSpec{
+		Input: "in.mkv", Dir: "/d", StartSeg: 5, Count: 4,
+		StartSec: 20, DurSec: 16, SegDur: 4, MaxHeight: 720, CopyAudio: true,
+		Burn: &BurnIn{Track: 2, W: 1728, H: 720},
+	}
+	args := batchArgs(spec, batchPlan{seekAt: 13.75, anchor: 19.75, backoff: 6.25, lead: 0.25})
+	g := argVal(t, args, "-filter_complex")
+	// The overlay pairs its inputs by timestamp, so the video may only be
+	// rebased after it.
+	overlayAt, trimAt := strings.Index(g, "overlay="), strings.Index(g, "trim=start=6.000")
+	if overlayAt < 0 || trimAt < overlayAt {
+		t.Errorf("graph = %q, want the trim after the overlay", g)
+	}
+	if !strings.Contains(g, "[0:s:2]scale=1728:720:force_original_aspect_ratio=decrease") {
+		t.Errorf("graph = %q, want track 2 fitted inside the output frame", g)
+	}
+	if maps := argVals(args, "-map"); !slices.Equal(maps, []string{"[v]", "0:a:0?"}) {
+		t.Errorf("-map = %v, want the graph's output and the audio", maps)
+	}
+	if has(args, "-vf") {
+		t.Error("-vf beside -filter_complex: ffmpeg rejects a stream filtered twice")
+	}
+}
+
+// A bitmap subtitle is sent once, when it appears, so a batch has to start
+// decoding early enough to catch one already on screen.
+func TestEncodeTargetBurnPreroll(t *testing.T) {
+	burn := &BurnIn{}
+	for _, c := range []struct {
+		spec BatchSpec
+		want float64
+	}{
+		{BatchSpec{StartSec: 64}, 63.75},
+		{BatchSpec{StartSec: 64, Burn: burn}, 63.75 - burnPreroll},
+		{BatchSpec{StartSec: 4, Burn: burn}, 0},
+	} {
+		if got := encodeTarget(c.spec, leadFor(c.spec.StartSec)); !closeTo(got, c.want) {
+			t.Errorf("encodeTarget(%v, burn=%t) = %v, want %v", c.spec.StartSec, c.spec.Burn != nil, got, c.want)
+		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"mediaplayer/internal/session"
@@ -35,7 +36,7 @@ func h264Probe() *transcode.ProbeResult {
 }
 
 func TestPlanStreamRemuxesBrowserH264(t *testing.T) {
-	p := planStream(h264Probe(), "", "", keyframesEvery(2, 120))
+	p := planStream(h264Probe(), streamRequest{}, keyframesEvery(2, 120))
 	if !p.CopyVideo || p.mode() != "remux" {
 		t.Fatalf("mode = %s, want remux for 8-bit h264 at source quality", p.mode())
 	}
@@ -59,7 +60,7 @@ func TestPlanStreamFallsBackToTranscode(t *testing.T) {
 		keyframes func() ([]float64, error)
 		scans     bool // remux was possible until the keyframes said no
 	}{
-		// MSE decodes Hi10P no better than a <video src> does.
+		// Neither is remuxed for a client that doesn't claim to decode it.
 		{"10-bit h264", hi10, "", keyframesEvery(2, 120), false},
 		{"not h264", hevc, "", keyframesEvery(2, 120), false},
 		{"quality cap", h264Probe(), "720", keyframesEvery(2, 120), false},
@@ -69,7 +70,7 @@ func TestPlanStreamFallsBackToTranscode(t *testing.T) {
 	for _, c := range cases {
 		scanned := false
 		kf := func() ([]float64, error) { scanned = true; return c.keyframes() }
-		p := planStream(c.probe, c.q, "", kf)
+		p := planStream(c.probe, streamRequest{Quality: c.q}, kf)
 		if p.CopyVideo || p.Boundaries != nil {
 			t.Errorf("%s: mode = %s, want transcode", c.name, p.mode())
 		}
@@ -82,7 +83,7 @@ func TestPlanStreamFallsBackToTranscode(t *testing.T) {
 }
 
 func TestPlanStreamQualityAndAudio(t *testing.T) {
-	p := planStream(h264Probe(), "480", "0", keyframesEvery(2, 120))
+	p := planStream(h264Probe(), streamRequest{Quality: "480", Audio: "0"}, keyframesEvery(2, 120))
 	if p.MaxHeight != 480 {
 		t.Errorf("MaxHeight = %d, want 480", p.MaxHeight)
 	}
@@ -91,11 +92,11 @@ func TestPlanStreamQualityAndAudio(t *testing.T) {
 	}
 	// An out-of-range or junk track falls back to the probed preference.
 	for _, audio := range []string{"7", "-1", "x"} {
-		if p := planStream(h264Probe(), "", audio, keyframesEvery(2, 120)); p.AudioIdx != 1 {
+		if p := planStream(h264Probe(), streamRequest{Audio: audio}, keyframesEvery(2, 120)); p.AudioIdx != 1 {
 			t.Errorf("audio=%q: AudioIdx = %d, want the preferred 1", audio, p.AudioIdx)
 		}
 	}
-	if p := planStream(h264Probe(), "source", "", keyframesEvery(2, 120)); p.MaxHeight != 0 {
+	if p := planStream(h264Probe(), streamRequest{Quality: "source"}, keyframesEvery(2, 120)); p.MaxHeight != 0 {
 		t.Errorf("q=source: MaxHeight = %d, want no cap", p.MaxHeight)
 	}
 }
@@ -117,5 +118,52 @@ func TestStreamHLSSegmentsNotCacheable(t *testing.T) {
 	}
 	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
 		t.Errorf("Cache-Control = %q, want no-store", cc)
+	}
+}
+
+func TestPlanStreamRemuxesClaimedCodecs(t *testing.T) {
+	hevc := h264Probe()
+	hevc.VCodec, hevc.PixFmt = "hevc", "yuv420p10le"
+	hevc.PreferredAudio = 0 // ac3
+	p := planStream(hevc, streamRequest{Caps: transcode.ParseCaps("hevc-10,ac3")}, keyframesEvery(2, 120))
+	if !p.CopyVideo || !p.CopyAudio || !slices.Equal(p.Caps, []string{"hevc-10", "ac3"}) {
+		t.Errorf("mode=%s acopy=%t caps=%v, want both streams copied on the two claims", p.mode(), p.CopyAudio, p.Caps)
+	}
+	// A transcode copies audio in some batches and not others, so only a codec
+	// every browser takes may be copied there.
+	p = planStream(hevc, streamRequest{Quality: "720", Caps: transcode.ParseCaps("hevc-10,ac3")}, keyframesEvery(2, 120))
+	if p.CopyVideo || p.CopyAudio || p.Caps != nil {
+		t.Errorf("mode=%s acopy=%t caps=%v, want a transcode resting on no claim", p.mode(), p.CopyAudio, p.Caps)
+	}
+}
+
+func TestPlanStreamHDR(t *testing.T) {
+	probe := h264Probe()
+	probe.VCodec, probe.PixFmt, probe.Transfer, probe.Width, probe.Height = "hevc", "yuv420p10le", "smpte2084", 3840, 1600
+	for q, height := range map[string]int{"": 1080, "720": 720, "source": 0} {
+		p := planStream(probe, streamRequest{Quality: q}, keyframesEvery(2, 120))
+		if p.ToneMap != "smpte2084" || p.MaxHeight != height {
+			t.Errorf("q=%q: tonemap=%q height=%d, want tone mapping at %d", q, p.ToneMap, p.MaxHeight, height)
+		}
+	}
+	// A client that decodes it gets the HDR untouched.
+	if p := planStream(probe, streamRequest{Caps: transcode.ParseCaps("hevc-10")}, keyframesEvery(2, 120)); p.ToneMap != "" || !p.CopyVideo {
+		t.Errorf("mode=%s tonemap=%q, want a plain remux", p.mode(), p.ToneMap)
+	}
+}
+
+func TestPlanStreamBurnIn(t *testing.T) {
+	probe := h264Probe()
+	probe.Width, probe.Height = 1920, 800
+	probe.SubtitleTracks = []transcode.SubtitleTrack{{Index: 0}, {Index: 3, Image: true}}
+	p := planStream(probe, streamRequest{Burn: "3", Quality: "480"}, keyframesEvery(2, 120))
+	if p.CopyVideo || p.Burn == nil || *p.Burn != (transcode.BurnIn{Track: 3, W: 1152, H: 480}) {
+		t.Errorf("mode=%s burn=%+v, want track 3 on a 1152x480 transcode", p.mode(), p.Burn)
+	}
+	// Text tracks, unknown ones and junk change nothing: still a remux.
+	for _, burn := range []string{"0", "1", "-1", "x", ""} {
+		if p := planStream(probe, streamRequest{Burn: burn}, keyframesEvery(2, 120)); p.Burn != nil || !p.CopyVideo {
+			t.Errorf("burn=%q: mode=%s burn=%+v, want it ignored", burn, p.mode(), p.Burn)
+		}
 	}
 }

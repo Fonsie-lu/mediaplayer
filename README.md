@@ -12,8 +12,11 @@ When launched on a terminal it opens a **TUI control panel** (Mounts / Stars / L
 - **Up to 10 named mounts**, each jumpable by number key (`1`–`9`, `0`).
 - **Smart stream decision** per file via `ffprobe`:
   - **Direct** — compatible codec/container served raw with native browser Range/seek (no ffmpeg). If the browser turns out not to play it after all (Safari and Matroska, say), the player switches to HLS on its own.
-  - **Remux** — h264 video bit-identically copied into HLS segments; only incompatible audio is re-encoded. Works for mpegts broadcast recordings too, whose timestamps don't start at zero.
-  - **Transcode** — full HLS transcode for anything else (including 10-bit h264, which no browser decodes), or any quality cap. Interlaced sources are deinterlaced.
+  - **Remux** — h264 (and HEVC, where the browser decodes it) bit-identically copied into HLS segments; only incompatible audio is re-encoded. Works for mpegts broadcast recordings too, whose timestamps don't start at zero.
+  - **Transcode** — full HLS transcode for anything else, or any quality cap. Interlaced sources are deinterlaced and HDR is tone-mapped to SDR (at up to 1080p, unless you pick `source`).
+- **Transcodes on the GPU when there is one** — VAAPI (AMD, Intel) or NVENC (NVIDIA), picked at startup by a real test encode. A video the GPU can't handle carries on in software, mid-stream if need be.
+- **Asks the browser what it can play** — HEVC, 10-bit h264, AC-3 and E-AC-3 are played as they are where the browser supports them and transcoded where it doesn't, including when it says it does and then fails. H.265 in MP4 or MKV plays without transcoding in Chromium and others that have a hardware decoder for it.
+- **Subtitles** — embedded text tracks and files beside the video (`movie.srt`, `movie.en.srt`; `.srt`, `.ass`, `.ssa`, `.vtt`) without transcoding; bitmap tracks (Blu-ray PGS, DVD, DVB) burned into the picture. The language you pick is remembered for the next video.
 - **Full timeline from the start** — a synthetic VOD playlist enumerates every segment up front, so the whole video is seekable immediately. Segments are generated on demand in bounded batches.
 - **Audio-track selection** (per-track codec/language reported by the probe).
 - **Resume positions** stored client-side; the file list shows a progress marker for partially watched files.
@@ -30,7 +33,7 @@ The following must be on the host's `PATH`:
 
 | Tool                | Purpose                                           |
 | ------------------- | ------------------------------------------------- |
-| `ffmpeg`            | HLS remux / transcode                             |
+| `ffmpeg`            | HLS remux / transcode, subtitles (built with `libzimg` for HDR) |
 | `ffprobe`           | Codec/container detection for the stream decision |
 | `ffmpegthumbnailer` | 300px previews and the 10-minute thumbnail sheet  |
 
@@ -74,6 +77,7 @@ When attached to a terminal, `./mediaplayer` runs the HTTP server in the backgro
   "host": "0.0.0.0",
   "port": 8090,
   "disk": "/dev/nvme0n1p3",
+  "encoder": "auto",
   "mounts": [{ "name": "home", "path": "/home/fonsie/vid/" }]
 }
 ```
@@ -86,6 +90,12 @@ When attached to a terminal, `./mediaplayer` runs the HTTP server in the backgro
   yet. Either a device node (`/dev/nvme0n1p3`, resolved to its current
   mountpoint) or a directory (`/srv/media`). Omit it and the readout is simply
   hidden until you're inside a mount.
+- `encoder` — what transcodes video. `auto` (the default) takes the first GPU
+  that passes a test encode and falls back to the CPU; `software` never touches
+  a GPU; `vaapi` and `nvenc` try only that kind; a device
+  (`/dev/dri/renderD129`) picks one GPU of several. Read at startup, and the log
+  says what was chosen, and why anything wasn't: a VAAPI device that can't be
+  opened usually means the user isn't in the `render` or `video` group.
 - `mounts` — up to 10 named directory roots. Mount paths can also be edited at runtime via the `/api/config` endpoint (changes are persisted back to the file).
 
 All filesystem access is sandboxed under the mount roots: user-supplied relative paths are cleaned and re-rooted, so `../../../etc` collapses to a path _inside_ the mount rather than escaping it.
@@ -187,6 +197,8 @@ keyboard: `▲`/`▼` move, `▶` opens, `⇅` sort, `⌕` filter, `✎` rename,
 | `1`–`9`, `0` | Jump to 10%–90%, `0` jumps to the start |
 | `m`          | Mute / unmute                           |
 | `f`          | Toggle fullscreen                       |
+| `c`          | Subtitles on / off                      |
+| `<` / `>`    | Slower / faster (0.5×–2×)               |
 | `?`          | Show the shortcut list                  |
 | `q` / `Esc`  | Close the player and return to browsing |
 
@@ -201,7 +213,7 @@ The server exposes two pages and a small JSON/HLS API:
 - `GET /` — file browser (`web/browser.html`)
 - `GET /player` — player (`web/player.html`); kept on a distinct URL so browser **back** returns to the browser
 - `GET /css/*`, `/js/*` — embedded static assets
-- `/api/*` — JSON API: `mounts`, `browse`, `rename`, `delete`, `preview`, `probe`, `disk`, `sheet`, `config`, and the streaming endpoints (`stream/direct`, `stream/open`, `stream/close`, `stream/hls/{sid}/...`)
+- `/api/*` — JSON API: `mounts`, `browse`, `rename`, `delete`, `preview`, `probe`, `subtitles`, `disk`, `sheet`, `config`, and the streaming endpoints (`stream/direct`, `stream/open`, `stream/close`, `stream/hls/{sid}/...`)
 
 Three of those endpoints are worth calling out:
 
@@ -220,9 +232,9 @@ For a detailed walkthrough of the stream decision flow, HLS batching, ffmpeg inv
 ```
 main.go                  entrypoint, embed, routing, signal handling, TUI/headless launch + restart
 internal/config/         config load/save, mounts, disk setting
-internal/api/            HTTP handlers, path safety, browse/stream/preview, sheet, stars, disk usage
+internal/api/            HTTP handlers, path safety, browse/stream/subtitles/preview, sheet, stars, disk usage
 internal/session/        session manager (one per stream open), segment batching, reaper
-internal/transcode/      ffprobe, keyframe scan, HLS batch (remux/encode)
+internal/transcode/      ffprobe, keyframe scan, HLS batch (remux/encode), subtitle extraction
 internal/applog/         in-memory parsed log sink (session/filename grouping) for the TUI
 internal/tui/            Bubble Tea control panel (Mounts / Stars / Logs tabs)
 web/                     embedded frontend (HTML, vanilla JS, CSS)

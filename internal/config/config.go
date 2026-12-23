@@ -37,8 +37,13 @@ type Snapshot struct {
 	// Disk is the filesystem the browser's free-space widget reports on:
 	// either a device node (/dev/nvme0n1p3, resolved to its mountpoint) or a
 	// directory. Empty disables the widget.
-	Disk   string  `json:"disk"`
-	Mounts []Mount `json:"mounts"`
+	Disk string `json:"disk"`
+	// Encoder picks the video encoder, read once at startup: "auto" (or
+	// empty) for the first GPU that works, "software", "vaapi", "nvenc", or
+	// the render node of one GPU (/dev/dri/renderD128). See
+	// transcode.DetectHardware.
+	Encoder string  `json:"encoder"`
+	Mounts  []Mount `json:"mounts"`
 }
 
 // clone deep-copies the mounts slice so a handed-out Snapshot can never alias

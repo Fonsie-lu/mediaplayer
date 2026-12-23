@@ -2,5 +2,6 @@
   "host": "0.0.0.0",
   "port": 8090,
   "disk": "/dev/nvme0n1p3",
+  "encoder": "auto",
   "mounts": [{ "name": "home", "path": "/home/fonsie/vid/" }]
 }

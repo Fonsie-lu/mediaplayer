@@ -57,7 +57,7 @@ func scanKeyframeFile(path string) ([]float64, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ffprobe",
 		"-v", "error",
-		"-select_streams", "v:0",
+		"-select_streams", "V:0",
 		"-show_entries", "packet=pts_time,flags",
 		"-of", "csv=p=0",
 		path,

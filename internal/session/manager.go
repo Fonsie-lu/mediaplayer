@@ -55,8 +55,12 @@ type Session struct {
 	// Origin is the source's container start time; see transcode.BatchSpec.
 	// Duration, Boundaries and every playlist position are measured from it.
 	Origin float64
-	// Deinterlace applies to encode mode; see transcode.BatchSpec.
+	// Deinterlace, ToneMap and Burn apply to encode mode; see
+	// transcode.BatchSpec.
 	Deinterlace bool
+	Rotated     bool
+	ToneMap     string
+	Burn        *transcode.BurnIn
 
 	// CopyVideo enables remux mode: segments are stream-copied and split on
 	// source keyframes, so Boundaries (NumSegments+1 ascending times, first 0,
@@ -66,7 +70,10 @@ type Session struct {
 	CopyAudio  bool
 	Boundaries []float64
 
-	mu    sync.Mutex
+	mu sync.Mutex
+	// HW is the GPU encode batches run on, nil for software. Set at
+	// construction and cleared, under mu, by the first batch to fail on it.
+	HW    *transcode.Hardware
 	batch *transcode.Batch
 	// retiring is the batch startBatchAt is stopping, from the moment it stops
 	// being s.batch until its ffmpeg has exited and cleaned up. Files in its
@@ -207,7 +214,9 @@ func (s *Session) EnsureSegment(ctx context.Context, n int) (*os.File, error) {
 				// cleanup removed. One batch started exactly at n is worth a
 				// try; if that one fails too, so does the request — which
 				// bounds the retries to one spawn per failing segment.
-				if b.StartSeg == n {
+				//
+				// A GPU batch gets one more, in software; see dropHardware.
+				if !s.dropHardware(b, n) && b.StartSeg == n {
 					s.mu.Unlock()
 					return nil, fmt.Errorf("ffmpeg exited without producing %s", transcode.SegName(n))
 				}
@@ -233,6 +242,23 @@ func (s *Session) EnsureSegment(ctx context.Context, n int) (*os.File, error) {
 			return nil, err
 		}
 	}
+}
+
+// dropHardware moves the session to the software encoder when finished batch b,
+// which should have produced segment n, was lost to the GPU: a picture size its
+// encoder refuses, a codec its driver chokes on, too many encodes at once. What
+// a test encode at startup can't know. It reports whether it did. Caller holds
+// s.mu.
+//
+// For good, not for one batch: whatever it was will most likely happen again,
+// and every attempt delays the segment someone is waiting for.
+func (s *Session) dropHardware(b *transcode.Batch, n int) bool {
+	if s.HW == nil || !b.Hardware || (!b.Failed() && b.StartSeg != n) {
+		return false
+	}
+	log.Printf("[session %s] %s encode failed, continuing in software", s.ID, s.HW.Name())
+	s.HW = nil
+	return true
 }
 
 // errRetry means "nothing to do, re-evaluate": another request installed a
@@ -360,7 +386,7 @@ func (s *Session) startBatchAt(ctx context.Context, n int) error {
 // segments forward, clamped to the end of the video, with the interior segment
 // boundaries as explicit split times in remux mode.
 //
-// Reads only fields fixed at session construction, so it needs no lock.
+// Everything it reads is fixed at session construction, except HW.
 func (s *Session) batchSpecFor(n int) transcode.BatchSpec {
 	count := BatchSize
 	if n+count > s.NumSegments() {
@@ -372,7 +398,11 @@ func (s *Session) batchSpecFor(n int) transcode.BatchSpec {
 			splits = append(splits, s.Boundaries[i])
 		}
 	}
+	s.mu.Lock()
+	hw := s.HW
+	s.mu.Unlock()
 	return transcode.BatchSpec{
+		HW:          hw,
 		Input:       s.Input,
 		Dir:         s.Dir,
 		StartSeg:    n,
@@ -384,6 +414,9 @@ func (s *Session) batchSpecFor(n int) transcode.BatchSpec {
 		AudioIdx:    s.AudioIdx,
 		Origin:      s.Origin,
 		Deinterlace: s.Deinterlace,
+		Rotated:     s.Rotated,
+		ToneMap:     s.ToneMap,
+		Burn:        s.Burn,
 		CopyVideo:   s.CopyVideo,
 		CopyAudio:   s.CopyAudio,
 		SplitTimes:  splits,

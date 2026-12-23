@@ -8,12 +8,17 @@ import (
 
 	"mediaplayer/internal/config"
 	"mediaplayer/internal/session"
+	"mediaplayer/internal/transcode"
 )
 
 type Handler struct {
 	Cfg      *config.Config
 	Sessions *session.Manager
 	Stars    *StarStore
+	// Hardware returns the GPU to transcode on, nil for software. A function
+	// because finding out takes test encodes, which main starts in the
+	// background; it blocks until they are done. Nil means software too.
+	Hardware func() *transcode.Hardware
 }
 
 // Register wires every endpoint. The patterns carry their method, so the mux
@@ -35,6 +40,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/disk", h.disk)
 	mux.HandleFunc("GET /api/sheet", h.sheet)
 	mux.HandleFunc("GET /api/probe", h.probe)
+	mux.HandleFunc("GET /api/subtitles", h.subtitles)
 	mux.HandleFunc("GET /api/stream/direct", h.streamDirect)
 	mux.HandleFunc("GET /api/stream/open", h.streamOpen)
 	mux.HandleFunc("POST /api/stream/close", h.streamClose)

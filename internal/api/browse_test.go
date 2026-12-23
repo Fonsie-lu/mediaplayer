@@ -59,6 +59,9 @@ func TestClassify(t *testing.T) {
 	if classify("a.MKV", false) != "video" {
 		t.Error("extension match should be case-insensitive")
 	}
+	if classify("a.vid", false) != "video" {
+		t.Error("vid should be video")
+	}
 	if classify("a.txt", false) != "other" {
 		t.Error("txt should be other")
 	}

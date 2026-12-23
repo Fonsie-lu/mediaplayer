@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,6 +65,10 @@ type Batch struct {
 	// (encode mode) renames segments into place atomically instead.
 	Sequential bool
 
+	// Hardware marks batches encoded on a GPU; see Failed.
+	Hardware bool
+
+	failed   atomic.Bool // set before done closes; see Failed
 	started  time.Time   // before ffmpeg ran: older files in range predate it
 	stopping atomic.Bool // Stop was called; see Stopping
 	done     chan struct{}
@@ -94,9 +99,23 @@ type BatchSpec struct {
 	// for an mpegts recording.
 	Origin float64
 
+	// HW (encode mode only) is the GPU to encode on, nil for software.
+	HW *Hardware
+
+	// Rotated says the container asks for the picture to be turned, which
+	// ffmpeg does by itself as long as it can touch the frames.
+	Rotated bool
+
 	// Deinterlace (encode mode only) runs the video through bwdif first.
 	// Browsers display interlaced frames as-is, combing and all.
 	Deinterlace bool
+
+	// ToneMap (encode mode only) is the source's HDR transfer function
+	// (ProbeResult.Transfer), "" for SDR. See toneMapFilter.
+	ToneMap string
+
+	// Burn (encode mode only) draws a bitmap subtitle track into the picture.
+	Burn *BurnIn
 
 	// CopyVideo enables remux mode: the source h264 stream is copied
 	// bit-for-bit and segments split on existing keyframes. CopyAudio
@@ -109,6 +128,13 @@ type BatchSpec struct {
 	// batch's internal segment boundaries — keyframe timestamps for segments
 	// StartSeg+1 .. StartSeg+Count-1.
 	SplitTimes []float64
+}
+
+// BurnIn names a bitmap subtitle track to draw into the video, and the size of
+// the frames it is drawn on.
+type BurnIn struct {
+	Track int // subtitle-stream-relative index
+	W, H  int // output frame size, after any height cap
 }
 
 // batchPlan is everything NewBatch decides before it can build an ffmpeg
@@ -175,6 +201,24 @@ func leadFor(startSec float64) float64 {
 	return math.Max(0, math.Min(segmentLead, startSec))
 }
 
+// burnPreroll is how much earlier a burn-in batch starts decoding, so that a
+// subtitle already on screen at the batch's first frame is drawn on it. Bitmap
+// subtitles are sent once, when they appear: starting any later than that, the
+// picture has none until the next one, and every batch seam that falls inside a
+// line of dialogue would blink it away. Longer than nearly any subtitle stays
+// up, at the price of a few seconds of extra decoding per batch.
+const burnPreroll = 6.0
+
+// encodeTarget is where an encode batch wants its content to start, before the
+// back-off walk finds out where a seek really lands.
+func encodeTarget(spec BatchSpec, lead float64) float64 {
+	want := spec.StartSec - lead
+	if spec.Burn != nil {
+		want = math.Max(0, want-burnPreroll)
+	}
+	return want
+}
+
 // planBatch decides the seek correction for spec by probing the input.
 //
 // Where -ss lands is container-dependent. Containers with a real keyframe
@@ -215,8 +259,8 @@ func planBatch(spec BatchSpec) batchPlan {
 	// Encode: seek early by the lead even when the probe fails, since the trim
 	// filter places t=0 where the content begins regardless of the landing.
 	lead := leadFor(spec.StartSec)
-	want := spec.StartSec - lead
-	p := batchPlan{seekAt: want, anchor: want, backoff: lead, lead: lead}
+	want := encodeTarget(spec, lead)
+	p := batchPlan{seekAt: want, anchor: spec.StartSec - lead, backoff: spec.StartSec - want, lead: lead}
 	if s, l, ok := correctSeek(want, func(at float64) (float64, error) {
 		return keyframeLanding(spec.Input, at, spec.Origin)
 	}); ok {
@@ -246,6 +290,91 @@ func planBatch(spec BatchSpec) batchPlan {
 // a GOP's decode delay would do.
 const timelinePad = 10.0
 
+// toneMapFilter converts HDR video (transfer is ffprobe's color_transfer) to
+// the SDR BT.709 every browser displays: undo the HDR curve to linear light,
+// move the wide BT.2020 primaries to BT.709, compress the highlights, re-encode
+// for SDR.
+//
+// npl is the brightness that becomes SDR white: 203 nits is where ITU-R BT.2408
+// puts it, for HDR10 and HLG alike (58% and 75% signal). The operator was picked
+// by converting a known SDR picture to HDR10 and back: mobius returned it within
+// 4% of its brightness, where the hable:npl=100 usually copied around came out a
+// fifth to a third too dark. A round trip can't check npl for HLG, since zscale
+// makes the same mistake both ways; the standard's signal levels can, and agree
+// with libplacebo's (gpuToneMap) at 203.
+func toneMapFilter(transfer string) string {
+	return hdrTags(transfer) + ",zscale=t=linear:npl=203,format=gbrpf32le," +
+		"zscale=p=bt709,tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+}
+
+// hdrTags labels the frames as the HDR video they are. Plenty of files name only
+// the transfer, and zscale fails on frames whose primaries it isn't told
+// (naming them in its own options, pin=, covers only its first instance).
+func hdrTags(transfer string) string {
+	return "setparams=color_primaries=bt2020:color_trc=" + transfer + ":colorspace=bt2020nc"
+}
+
+// CanToneMap reports whether this host's ffmpeg has the filters toneMapFilter
+// needs; zscale is an optional build dependency (libzimg). Without them HDR is
+// transcoded as it always was, flat but playing.
+var CanToneMap = sync.OnceValue(func() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), landingProbeTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ffmpeg", "-hide_banner", "-filters").Output()
+	ok := err == nil && strings.Contains(string(out), " zscale ") && strings.Contains(string(out), " tonemap ")
+	if !ok {
+		log.Printf("ffmpeg has no zscale/tonemap filters: HDR video will look washed out when transcoded")
+	}
+	return ok
+})
+
+// videoFilters returns the encode-mode filter chain up to but excluding any
+// subtitle overlay. trim is the pair that cuts the backoff off again, empty
+// when there is nothing to cut.
+//
+// Deinterlacing goes first, on the source frames: bwdif is temporal, so it
+// wants its neighbours before the trim discards any. deint=interlaced leaves
+// frames not flagged as interlaced untouched, which makes it safe on streams
+// that mix the two (DVB ad breaks). Tone mapping goes last, on the scaled
+// picture: it works in 32-bit float and costs several times what the scaler
+// does per pixel. On the GPU the two are one filter.
+func videoFilters(spec BatchSpec, trim []string) []string {
+	if spec.gpuFrames() {
+		return append(slices.Clone(trim), gpuToneMap(spec.ToneMap, spec.MaxHeight)...)
+	}
+	var vf []string
+	if spec.Deinterlace {
+		vf = append(vf, "bwdif=mode=send_frame:deint=interlaced")
+	}
+	vf = append(vf, trim...)
+	if spec.MaxHeight > 0 {
+		vf = append(vf, fmt.Sprintf("scale=-2:'min(%d,ih)':flags=lanczos", spec.MaxHeight))
+	}
+	if spec.ToneMap != "" {
+		vf = append(vf, toneMapFilter(spec.ToneMap))
+	}
+	return vf
+}
+
+// burnGraph is the filter graph that draws spec.Burn into the video, ending in
+// the label [v]. Here the trim comes after the overlay: the two inputs are
+// matched up by timestamp, so neither may be rebased before they meet.
+//
+// The subtitle canvas is fitted inside the frame rather than laid over it
+// pixel for pixel. A Blu-ray's is always 1920x1080 while the film it belongs to
+// is often cropped to 1920x800, and unscaled its lowest lines would fall
+// outside the picture.
+func burnGraph(spec BatchSpec, trim []string) string {
+	vf := videoFilters(spec, nil)
+	if len(vf) == 0 {
+		vf = []string{"null"}
+	}
+	out := append([]string{"overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass"}, trim...)
+	out = append(out, spec.HW.uploadFilters(false)...)
+	return fmt.Sprintf("[0:V:0]%s[base];[0:s:%d]scale=%d:%d:force_original_aspect_ratio=decrease[sub];[base][sub]%s[v]",
+		strings.Join(vf, ","), spec.Burn.Track, spec.Burn.W, spec.Burn.H, strings.Join(out, ","))
+}
+
 // batchArgs builds ffmpeg's full argument list for spec under plan. Pure: no
 // filesystem access, no subprocesses — the streaming path's trickiest logic
 // (which muxer, what gets copied, how the timeline is rebased) reduced to a
@@ -258,10 +387,19 @@ func batchArgs(spec BatchSpec, plan batchPlan) []string {
 	seekAt, anchor, backoff := plan.seekAt, plan.anchor, plan.backoff
 	// What the trim filter cuts: everything the seek reached before the lead.
 	trimAt := backoff - plan.lead
+	video := "0:V:0?"
+	if spec.Burn != nil && !spec.CopyVideo {
+		video = "[v]" // burnGraph's output
+	}
 
 	args := []string{
 		"-hide_banner",
 		"-loglevel", "error",
+	}
+	if !spec.CopyVideo {
+		args = append(args, spec.HW.inputArgs(spec.gpuFrames())...)
+	}
+	args = append(args,
 		"-ss", strconv.FormatFloat(seekAt, 'f', 3, 64),
 		"-i", spec.Input,
 		// Both modes measure -t from where their content begins rather than
@@ -269,20 +407,14 @@ func batchArgs(spec BatchSpec, plan batchPlan) []string {
 		// lead in encode mode — so stretch it by however much earlier that is
 		// or the batch tail comes up short.
 		"-t", strconv.FormatFloat(spec.DurSec+(spec.StartSec-anchor), 'f', 3, 64),
-		"-map", "0:v:0?",
+		"-map", video,
 		"-map", fmt.Sprintf("0:a:%d?", spec.AudioIdx),
-	}
+	)
 	if spec.CopyVideo {
 		args = append(args, "-c:v", "copy")
 	} else {
+		args = append(args, spec.HW.codecArgs()...)
 		args = append(args,
-			"-c:v", "libx264",
-			// LAN-only target: bitrate is free, CPU is not. A low CRF with a
-			// fast preset buys quality with bits instead of encode time,
-			// keeping batches comfortably faster than realtime.
-			"-preset", "veryfast",
-			"-crf", "19",
-			"-pix_fmt", "yuv420p",
 			// Every segment must open on an IDR. The grid is offset by the
 			// lead because t=0 is the lead's start, not StartSec, so the first
 			// forced keyframe lands on StartSec and the rest follow SegDur from
@@ -299,25 +431,16 @@ func batchArgs(spec BatchSpec, plan batchPlan) []string {
 		// would be the tidier zero — because ffmpeg drops video frames whose
 		// filtered PTS is negative (measured: the audio lead survived, the
 		// video lead did not, and the segment started at StartSec after all).
-		//
-		// Deinterlacing goes first, on the source frames: bwdif is temporal,
-		// so it wants its neighbours before the trim discards any. deint=
-		// interlaced leaves frames not flagged as interlaced untouched, which
-		// makes it safe on streams that mix the two (DVB ad breaks).
-		var vf []string
-		if spec.Deinterlace {
-			vf = append(vf, "bwdif=mode=send_frame:deint=interlaced")
-		}
+		var trim []string
 		if trimAt > 0 {
-			vf = append(vf,
+			trim = []string{
 				fmt.Sprintf("trim=start=%.3f", trimAt),
 				fmt.Sprintf("setpts=PTS-%.3f/TB", trimAt),
-			)
+			}
 		}
-		if spec.MaxHeight > 0 {
-			vf = append(vf, fmt.Sprintf("scale=-2:'min(%d,ih)':flags=lanczos", spec.MaxHeight))
-		}
-		if len(vf) > 0 {
+		if spec.Burn != nil {
+			args = append(args, "-filter_complex", burnGraph(spec, trim))
+		} else if vf := append(videoFilters(spec, trim), spec.HW.uploadFilters(spec.gpuFrames())...); len(vf) > 0 {
 			args = append(args, "-vf", strings.Join(vf, ","))
 		}
 	}
@@ -432,6 +555,9 @@ func NewBatch(spec BatchSpec) (*Batch, error) {
 	if err := os.MkdirAll(spec.Dir, 0o755); err != nil {
 		return nil, err
 	}
+	if spec.ToneMap != "" && !spec.gpuFrames() && !CanToneMap() {
+		spec.ToneMap = ""
+	}
 	cmd := exec.Command("ffmpeg", batchArgs(spec, planBatch(spec))...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return &Batch{
@@ -440,6 +566,7 @@ func NewBatch(spec BatchSpec) (*Batch, error) {
 		Count:      spec.Count,
 		Cmd:        cmd,
 		Sequential: spec.CopyVideo,
+		Hardware:   spec.HW != nil && !spec.CopyVideo,
 		done:       make(chan struct{}),
 	}, nil
 }
@@ -470,8 +597,14 @@ func (b *Batch) Start() error {
 			case !b.stopping.Load():
 				// Not our signal, so ffmpeg itself gave up. Its log is in a
 				// session dir that is about to be deleted; its last line is
-				// what explains the failure.
-				log.Printf("ffmpeg batch [%d..%d] failed (%v): %s", first, last, werr, lastLine(logPath))
+				// what explains the failure — except on a GPU; see gpuError.
+				b.failed.Store(true)
+				why := lastLine(logPath)
+				if b.Hardware {
+					raw, _ := os.ReadFile(logPath)
+					why = gpuError(raw)
+				}
+				log.Printf("ffmpeg batch [%d..%d] failed (%v): %s", first, last, werr, why)
 			}
 			// Whatever ended it, the segment it was writing may be cut short
 			// under its final name — drop it before waiters re-check.
@@ -481,6 +614,10 @@ func (b *Batch) Start() error {
 	}()
 	return nil
 }
+
+// Failed reports whether ffmpeg gave up by itself, as opposed to finishing or
+// being stopped. Only meaningful once the batch has Finished.
+func (b *Batch) Failed() bool { return b.failed.Load() }
 
 // lastLine returns the last non-empty line of the file at path, or "" when it
 // can't be read.
@@ -555,7 +692,7 @@ func probeLanding(input string, target, origin float64) (float64, error) {
 	out, err := exec.CommandContext(ctx, "ffmpeg", "-v", "error",
 		"-ss", strconv.FormatFloat(target, 'f', 3, 64),
 		"-i", input,
-		"-map", "0:v:0",
+		"-map", "0:V:0",
 		"-c", "copy",
 		"-frames:v", "1",
 		"-copyts",
@@ -627,7 +764,7 @@ func keyframeLanding(input string, target, origin float64) (float64, error) {
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "ffprobe", "-v", "error",
 		"-read_intervals", "+"+strconv.FormatFloat(target, 'f', 3, 64)+"%+#2000",
-		"-select_streams", "v:0",
+		"-select_streams", "V:0",
 		"-show_entries", "packet=pts_time,flags",
 		"-of", "csv=p=0", input,
 	).Output()
